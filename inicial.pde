@@ -9,6 +9,8 @@ ArrayList<Punto> puntosGlobales = new ArrayList<Punto>();
 
 void settings() {
   size(1200, 800);
+  pixelDensity(1); // big perf win on Retina/high-DPI
+  noSmooth();      // must be called in settings() in Processing 4
 }
 
 void setup() {
@@ -36,20 +38,56 @@ void draw() {
   // Alpha is now 0–255 because we set colorMode(..., 255) in setup.
   fill(#070813, 10);
   rect(0, 0, width, height);
-  
+
   frameCounter++;
-  if (frameCounter % updateInterval == 0) updateAutomata();
-  
-  drawAutomata();
-  
-  for (Ola o : olas) {
-    o.display();
-    o.update();
+
+  try {
+    if (frameCounter % updateInterval == 0) updateAutomata();
+  } catch (Throwable e) {
+    println("[CRASH] updateAutomata @ frame " + frameCount);
+    e.printStackTrace();
+    noLoop();
+    return;
   }
-  
-  injectPointsToAutomata();
-  
-  if (frameCount % 15 == 0) filter(BLUR, 2);
+
+  try {
+    drawAutomata();
+  } catch (Throwable e) {
+    println("[CRASH] drawAutomata @ frame " + frameCount);
+    e.printStackTrace();
+    noLoop();
+    return;
+  }
+
+  try {
+    for (Ola o : olas) {
+      o.display();
+      o.update();
+    }
+  } catch (Throwable e) {
+    println("[CRASH] Ola display/update @ frame " + frameCount);
+    e.printStackTrace();
+    noLoop();
+    return;
+  }
+
+  try {
+    injectPointsToAutomata();
+  } catch (Throwable e) {
+    println("[CRASH] injectPointsToAutomata @ frame " + frameCount);
+    e.printStackTrace();
+    noLoop();
+    return;
+  }
+
+  try {
+    if (frameCount % 30 == 0) filter(BLUR, 1);
+  } catch (Throwable e) {
+    println("[CRASH] filter(BLUR) @ frame " + frameCount);
+    e.printStackTrace();
+    noLoop();
+    return;
+  }
 }
 
 
