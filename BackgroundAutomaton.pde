@@ -1,7 +1,18 @@
 // Background cellular automaton (Conway-like)
 
-// Grid data
+// Grid data (background automaton runs on its own coarse grid)
 int cols, rows;
+int bgScale = 2;        // 1 = full res, 2 = 4x fewer cells (recommended), 3 = 9x fewer
+int bgCellW, bgCellH;   // effective cell size for background only
+
+// --- Debug ---
+boolean DBG = true;
+int DBG_EVERY = 120;           // frames between debug prints
+int dbgFrame = 0;
+float dbgMaxLife = 0;
+float dbgMaxHeat = 0;
+int dbgNaNs = 0;
+String dbgLast = "";
 
 float[][] grid;
 float[][] next;
@@ -31,6 +42,37 @@ float tubeBloomY = 0.85;    // vertical bloom factor
 
 // Heat / refractory field: speeds recovery after strong injection
 float[][] heatGrid;
+// Lava-lamp flow fields (cell-space velocities)
+float[][] velX, velY;
+float[][] velX2, velY2;
+
+// Buffers for advection (life/heat/color/field)
+float[][] advLife;
+float[][] heatNextGrid;
+float[][] advHeat;
+float[][] advHue;
+float[][] advSat;
+float[][] advBri;
+float[][] advField;
+
+float[][] advEdge;
+
+// Fast rendering: draw at CA resolution (cols x rows) and scale up
+PGraphics caLayer;
+PGraphics caGlow;
+int glowEvery = 2;          // update glow buffer every N frames (>=1)
+float glowBlur = 2.0;       // blur radius on the low-res buffer
+float glowAlpha = 90;       // 0..255, strength of glow layer
+
+// Flow tuning (cells per updateAutomata step)
+float advectDt = 0.90;       // advection step in cell units
+float velDamp = 0.93;        // viscous drag (lower = more gooey)
+float velMax = 1.25;         // max speed in cells/update
+float buoyStrength = 0.55;   // upward push from heat
+float ambientHeat = 0.12;    // baseline heat (above this rises)
+float swirlStrength = 0.35;  // small sideways wobble
+float tension = 0.16;        // surface-tension-like pull from density gradients
+float velAdvectDamp = 0.98;  // how much velocity survives self-advection
 float heatGain = 0.55;     // how much injected energy increases heat
 float heatDecay = 0.90;    // per-update decay (smaller = faster recovery)
 float heatResist = 0.65;   // reduces further injection when already hot
@@ -45,19 +87,19 @@ float injectColorBlend = 0.45;
 
 // --- Blob / Lenia-style MNCA tuning ---
 float blobDiffusion = 0.05;   // slight diffusion = stable blobs, still many individuals
-float blobThr = 0.44;         // higher threshold -> smaller cores (more individuals)
-float blobSoft = 0.030;       // thinner edge transition
+float blobThr = 0.45;         // higher threshold -> smaller cores (more individuals)
+float blobSoft = 0.050;       // thinner edge transition
 float blobWallBoost = 18;     // slimmer/less dominant membranes
 
 // More individuals + size diversity
-float seedChance = 0.020;     // chance per cell to nucleate when conditions allow
-float seedLife = 0.18;        // initial life for new seeds
-float splitErode = 0.035;     // erodes large blobs at high-curvature edges -> encourages splitting
+float seedChance = 0.1;     // chance per cell to nucleate when conditions allow
+float seedLife = 0.10;        // initial life for new seeds
+float splitErode = 0.05;     // erodes large blobs at high-curvature edges -> encourages splitting
 float sizeVarAmt = 0.22;      // per-cell threshold variation (0..0.4)
 
 // Lenia-ish growth parameters (multi-neighborhood)
-float leniaMu = 0.31;         // slightly lower target density -> more pockets
-float leniaSigma = 0.060;     // narrower viable band -> smaller structures
+float leniaMu = 0.28;         // slightly lower target density -> more pockets
+float leniaSigma = 0.040;     // narrower viable band -> smaller structures
 float leniaDt = 0.20;         // slightly faster dynamics
 
 // --- MNCA (Multiple-Neighborhood Cellular Automaton) ---
@@ -82,8 +124,10 @@ float s2Lo = 0.10, s2Hi = 0.44, s2K = 0.060;   // mid ring band (r=2)
 
 // Initialize the background automaton grids
 void initBackgroundAutomaton() {
-  cols = width / cellWidth;
-  rows = height / cellHeight;
+  bgCellW = max(1, cellWidth * bgScale);
+  bgCellH = max(1, cellHeight * bgScale);
+  cols = width / bgCellW;
+  rows = height / bgCellH;
   grid = new float[cols][rows];
   next = new float[cols][rows];
   hueGrid = new float[cols][rows];
@@ -94,6 +138,26 @@ void initBackgroundAutomaton() {
   edgeGrid = new float[cols][rows];
   geoGrid = new float[cols][rows];
   heatGrid = new float[cols][rows];
+
+  velX = new float[cols][rows];
+  velY = new float[cols][rows];
+  velX2 = new float[cols][rows];
+  velY2 = new float[cols][rows];
+
+  advLife = new float[cols][rows];
+  heatNextGrid = new float[cols][rows];
+  advHeat = new float[cols][rows];
+  advHue = new float[cols][rows];
+  advSat = new float[cols][rows];
+  advBri = new float[cols][rows];
+  advField = new float[cols][rows];
+  advEdge = new float[cols][rows];
+
+  // Low-res render buffers (cheap to blur)
+  caLayer = createGraphics(cols, rows);
+  caGlow  = createGraphics(cols, rows);
+  caLayer.noSmooth();
+  caGlow.noSmooth();
 
   initMNCAOffsets();
 }
@@ -150,11 +214,151 @@ float neighborhoodAvg(int x, int y, IntList dxs, IntList dys) {
   return (n == 0) ? 0 : (sum / n);
 }
 
+int wrapi(int i, int n) {
+  int r = i % n;
+  return (r < 0) ? (r + n) : r;
+}
+
+float sampleBilinear(float[][] a, float fx, float fy) {
+  // Robust wrap to [0, cols) and [0, rows)
+  if (cols <= 0 || rows <= 0) return 0;
+
+  fx = fx - floor(fx / (float)cols) * cols;
+  fy = fy - floor(fy / (float)rows) * rows;
+  if (fx < 0) fx += cols;
+  if (fy < 0) fy += rows;
+  // Guard against rare float edge cases where fx==cols or fy==rows
+  if (fx >= cols) fx = 0;
+  if (fy >= rows) fy = 0;
+
+  int x0 = (int)fx;
+  int y0 = (int)fy;
+  int x1 = (x0 + 1) % cols;
+  int y1 = (y0 + 1) % rows;
+
+  float tx = fx - x0;
+  float ty = fy - y0;
+
+  float v00 = a[x0][y0];
+  float v10 = a[x1][y0];
+  float v01 = a[x0][y1];
+  float v11 = a[x1][y1];
+
+  float a0 = lerp(v00, v10, tx);
+  float a1 = lerp(v01, v11, tx);
+  return lerp(a0, a1, ty);
+}
+
+float sampleHueBilinear(float[][] h, float fx, float fy) {
+  // Hue wraps around, so sample on the unit circle.
+  if (cols <= 0 || rows <= 0) return 0;
+
+  fx = fx - floor(fx / (float)cols) * cols;
+  fy = fy - floor(fy / (float)rows) * rows;
+  if (fx < 0) fx += cols;
+  if (fy < 0) fy += rows;
+  if (fx >= cols) fx = 0;
+  if (fy >= rows) fy = 0;
+
+  int x0 = (int)fx;
+  int y0 = (int)fy;
+  int x1 = (x0 + 1) % cols;
+  int y1 = (y0 + 1) % rows;
+
+  float tx = fx - x0;
+  float ty = fy - y0;
+
+  float h00 = radians(h[x0][y0]);
+  float h10 = radians(h[x1][y0]);
+  float h01 = radians(h[x0][y1]);
+  float h11 = radians(h[x1][y1]);
+
+  float c00 = cos(h00), s00 = sin(h00);
+  float c10 = cos(h10), s10 = sin(h10);
+  float c01 = cos(h01), s01 = sin(h01);
+  float c11 = cos(h11), s11 = sin(h11);
+
+  float c0 = lerp(c00, c10, tx);
+  float c1 = lerp(c01, c11, tx);
+  float s0 = lerp(s00, s10, tx);
+  float s1 = lerp(s01, s11, tx);
+
+  float c = lerp(c0, c1, ty);
+  float s = lerp(s0, s1, ty);
+
+  float ang = degrees(atan2(s, c));
+  if (ang < 0) ang += 360;
+  return ang;
+}
+
+void dbgPrint(String msg) {
+  if (DBG) println("[DBG] " + msg);
+}
+
+void dbgPrintStats(String tag) {
+  if (!DBG) return;
+  dbgFrame++;
+  if (dbgFrame % DBG_EVERY != 0) return;
+
+  Runtime rt = Runtime.getRuntime();
+  long used = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
+  long total = rt.totalMemory() / (1024 * 1024);
+  long max = rt.maxMemory() / (1024 * 1024);
+
+  println("[DBG] " + tag
+    + " | frame=" + frameCount
+    + " fps=" + nf(frameRate, 0, 1)
+    + " cols=" + cols + " rows=" + rows
+    + " puntos=" + (puntosGlobales == null ? -1 : puntosGlobales.size())
+    + " maxLife=" + nf(dbgMaxLife, 0, 3)
+    + " maxHeat=" + nf(dbgMaxHeat, 0, 3)
+    + " NaNs=" + dbgNaNs
+    + " memUsedMB=" + used + "/" + total + " (max " + max + ")"
+    + (dbgLast.length() > 0 ? (" last=" + dbgLast) : "")
+  );
+
+  // reset rolling stats
+  dbgMaxLife = 0;
+  dbgMaxHeat = 0;
+  dbgNaNs = 0;
+  dbgLast = "";
+}
+
+void dbgCheckFinite(float v, String name, int x, int y) {
+  if (!DBG) return;
+  if (Float.isNaN(v) || Float.isInfinite(v)) {
+    dbgNaNs++;
+    dbgLast = name + "@(" + x + "," + y + ")=" + v;
+  }
+}
+
+void dbgValidateBuffers() {
+  if (!DBG) return;
+  if (cols <= 0 || rows <= 0) {
+    dbgPrint("Invalid grid size cols=" + cols + " rows=" + rows);
+  }
+  int n = cols * rows;
+  if (caLayer != null && caLayer.pixels != null) {
+    int pd = max(1, caLayer.pixelDensity);
+    int expected = n * pd * pd;
+    if (caLayer.pixels.length != expected) {
+      dbgPrint("caLayer.pixels length mismatch: " + caLayer.pixels.length + " vs " + expected + " (pd=" + pd + ")");
+    }
+  }
+  if (caGlow != null && caGlow.pixels != null) {
+    int pd = max(1, caGlow.pixelDensity);
+    int expected = n * pd * pd;
+    if (caGlow.pixels.length != expected) {
+      dbgPrint("caGlow.pixels length mismatch: " + caGlow.pixels.length + " vs " + expected + " (pd=" + pd + ")");
+    }
+  }
+}
+
 // Inject points from spiral automaton into background grid
 void injectPointsToAutomata() {
   for (Punto p : puntosGlobales) {
-    int cx = int(p.x / cellWidth);
-    int cy = int(p.y / cellHeight);
+    int cx = int(p.x / bgCellW);
+    int cy = int(p.y / bgCellH);
     if (cx >= 0 && cx < cols && cy >= 0 && cy < rows) {
       float energia = map(p.bri * p.sat, 0, 10000, 0, 1.0);
 
@@ -179,10 +383,62 @@ void injectPointsToAutomata() {
 
 // Update the background automaton state (MNCA)
 void updateAutomata() {
+  if (grid == null || next == null || heatGrid == null) {
+    dbgPrint("updateAutomata called before init");
+    return;
+  }
+  dbgValidateBuffers();
+
+  // rolling stats
+  float localMaxLife = 0;
+  float localMaxHeat = 0;
+
   for (int x = 0; x < cols; x++) {
     for (int y = 0; y < rows; y++) {
       float life = grid[x][y];
       float heat = heatGrid[x][y];
+      dbgCheckFinite(life, "life", x, y);
+      dbgCheckFinite(heat, "heat", x, y);
+      if (life > localMaxLife) localMaxLife = life;
+      if (heat > localMaxHeat) localMaxHeat = heat;
+
+      // --- Flow forces (lava lamp) ---
+      int xm = (x - 1 + cols) % cols;
+      int xp = (x + 1) % cols;
+      int ym = (y - 1 + rows) % rows;
+      int yp = (y + 1) % rows;
+
+      // Surface-tension-ish pull from density gradients (keeps blobs rounded)
+      float gradx = grid[xp][y] - grid[xm][y];
+      float grady = grid[x][yp] - grid[x][ym];
+
+      float vx = velX[x][y];
+      float vy = velY[x][y];
+
+      float act = 0.20 + 0.80 * max(life, heat); // only move where something exists
+
+      vx += -tension * gradx * act;
+      vy += -tension * grady * act;
+
+      // Buoyancy: hot rises, cool sinks slightly
+      float buoy = (heat - ambientHeat);
+      vy += -buoyStrength * buoy * act;
+
+      // Small swirl/wobble to get lava-lamp drift
+      float t = frameCount * 0.02;
+      float nA = noise(x * 0.08, y * 0.08, t);
+      float nB = noise((x + 37) * 0.08, (y + 91) * 0.08, t);
+      vx += (nA - 0.5) * 2.0 * swirlStrength * act;
+      vy += (nB - 0.5) * 2.0 * (swirlStrength * 0.35) * act;
+
+      // Viscous drag + clamp
+      vx *= velDamp;
+      vy *= velDamp;
+      vx = constrain(vx, -velMax, velMax);
+      vy = constrain(vy, -velMax, velMax);
+
+      velX[x][y] = vx;
+      velY[x][y] = vy;
 
       // Multiple neighborhood densities (averages in [0..1])
       float n1 = neighborhoodAvg(x, y, nb1Dx, nb1Dy); // r=1
@@ -208,7 +464,6 @@ void updateAutomata() {
       // Integrate growth (continuous CA)
       life = constrain(life + leniaDt * growth, 0, 1);
 
-      
       float avg1 = (n1 * nb1Dx.size() + life) / (nb1Dx.size() + 1.0);
       life = lerp(life, avg1, blobDiffusion);
 
@@ -233,12 +488,6 @@ void updateAutomata() {
       fieldGrid[x][y] = field;
       edgeGrid[x][y] = edge;
 
-      // --- Geography / elevation memory ---
-      // Elevation follows the smoothed field and keeps a long-lived "terrain" feel.
-      float geoTarget = constrain(field + geoEdgeLift * edge, 0, 1);
-      float prevGeo = geoGrid[x][y] * geoDecay;
-      geoGrid[x][y] = constrain(lerp(prevGeo, geoTarget, geoMix), 0, 1);
-
       // When life is low, drift color toward the muted background palette (existing behavior)
       if (life < 0.1) {
         hueGrid[x][y] = lerp(hueGrid[x][y], random(20, 100), 0.02);
@@ -260,17 +509,88 @@ void updateAutomata() {
       heatGrid[x][y] = heat * heatDecay;
 
       next[x][y] = constrain(life, 0, 1);
+      heatNextGrid[x][y] = heatGrid[x][y];
+      // --- Geography / elevation memory ---
+      // (Moved after advection)
     }
   }
 
-  float[][] temp = grid;
-  grid = next;
-  next = temp;
+  // --- Semi-Lagrangian advection (proper lava-lamp melt) ---
+  for (int x = 0; x < cols; x++) {
+    for (int y = 0; y < rows; y++) {
+      float vx = velX[x][y];
+      float vy = velY[x][y];
+
+      float sx = x - vx * advectDt;
+      float sy = y - vy * advectDt;
+      dbgCheckFinite(sx, "sx", x, y);
+      dbgCheckFinite(sy, "sy", x, y);
+
+      // Advect the evolved life/heat and the visual fields
+      advLife[x][y] = sampleBilinear(next, sx, sy);
+      advHeat[x][y] = sampleBilinear(heatNextGrid, sx, sy);
+
+      advSat[x][y] = sampleBilinear(satGrid, sx, sy);
+      advBri[x][y] = sampleBilinear(briGrid, sx, sy);
+      advHue[x][y] = sampleHueBilinear(hueGrid, sx, sy);
+
+      advField[x][y] = sampleBilinear(fieldGrid, sx, sy);
+      advEdge[x][y] = sampleBilinear(edgeGrid, sx, sy);
+
+      // Self-advect velocity for smoother flow
+      velX2[x][y] = sampleBilinear(velX, sx, sy) * velAdvectDamp;
+      velY2[x][y] = sampleBilinear(velY, sx, sy) * velAdvectDamp;
+    }
+  }
+
+  // Swap in advected fields
+  float[][] tmp;
+
+  tmp = grid; grid = advLife; advLife = tmp;
+  tmp = heatGrid; heatGrid = advHeat; advHeat = tmp;
+
+  tmp = hueGrid; hueGrid = advHue; advHue = tmp;
+  tmp = satGrid; satGrid = advSat; advSat = tmp;
+  tmp = briGrid; briGrid = advBri; advBri = tmp;
+
+  tmp = fieldGrid; fieldGrid = advField; advField = tmp;
+  tmp = edgeGrid; edgeGrid = advEdge; advEdge = tmp;
+
+  tmp = velX; velX = velX2; velX2 = tmp;
+  tmp = velY; velY = velY2; velY2 = tmp;
+
+  // Update geography AFTER advection so terrain follows the melted shapes
+  for (int x = 0; x < cols; x++) {
+    for (int y = 0; y < rows; y++) {
+      float field = fieldGrid[x][y];
+      float edge = edgeGrid[x][y];
+      float geoTarget = constrain(field + geoEdgeLift * edge, 0, 1);
+      float prevGeo = geoGrid[x][y] * geoDecay;
+      geoGrid[x][y] = constrain(lerp(prevGeo, geoTarget, geoMix), 0, 1);
+    }
+  }
+  dbgMaxLife = max(dbgMaxLife, localMaxLife);
+  dbgMaxHeat = max(dbgMaxHeat, localMaxHeat);
+  dbgPrintStats("updateAutomata");
 }
 
-// Draw the background automaton
+// Draw the background automaton (fast path: render low-res and scale up)
 void drawAutomata() {
-  loadPixels();
+  if (caLayer == null || caGlow == null) {
+    dbgPrint("drawAutomata: caLayer/caGlow not initialized");
+    return;
+  }
+  dbgValidateBuffers();
+  dbgPrintStats("drawAutomata");
+  // Draw base layer at CA resolution
+  caLayer.beginDraw();
+  caLayer.colorMode(HSB, 360, 100, 100, 255);
+  caLayer.noSmooth();
+  caLayer.loadPixels();
+
+  // Clear to transparent
+  java.util.Arrays.fill(caLayer.pixels, 0);
+
   for (int x = 0; x < cols; x++) {
     for (int y = 0; y < rows; y++) {
       float life = fieldGrid[x][y];
@@ -280,92 +600,83 @@ void drawAutomata() {
       float thrLocal = blobThr * (1.0 - sizeVarAmt * 0.5 + sizeVarAmt * hv);
       float softLocal = blobSoft * (0.85 + 0.35 * hv);
 
-      // Thresholded core for metaball/amoeba look (Slackermanz-ish)
       float core = smoothstep(thrLocal - softLocal, thrLocal + softLocal, life);
+      if (core <= 0.01) continue;
+
       float edge = edgeGrid[x][y];
 
-      if (core > 0.01) {
-        float colorHue = hueGrid[x][y];
-        float colorSat = satGrid[x][y];
+      float colorHue = hueGrid[x][y];
+      float colorSat = satGrid[x][y];
 
-        // Geography: per-cell elevation controls saturation + brightness to form "terrain"
-        float geo = geoGrid[x][y];
-        float geoSatMul = lerp(geoSatMin, geoSatMax, geo);
-        float geoBriMul = lerp(geoBriMin, geoBriMax, geo);
+      // Geography: per-cell elevation controls saturation + brightness to form "terrain"
+      float geo = geoGrid[x][y];
+      float geoSatMul = lerp(geoSatMin, geoSatMax, geo);
+      float geoBriMul = lerp(geoBriMin, geoBriMax, geo);
 
-        // Solid interiors + bright "cell wall" boundaries
-        float colorBri = (briGrid[x][y] * (0.18 + 0.95 * core) + blobWallBoost * edge) * geoBriMul;
-        colorBri = constrain(colorBri, 0, 100);
+      float colorBri = (briGrid[x][y] * (0.18 + 0.95 * core) + blobWallBoost * edge) * geoBriMul;
+      colorBri = constrain(colorBri, 0, 100);
 
-        colorSat *= geoSatMul;
+      colorSat *= geoSatMul;
+      colorSat = lerp(colorSat, 0, constrain(edge * 0.55, 0, 1));
 
-        // Slightly desaturate at walls to read as bright membranes
-        colorSat = lerp(colorSat, 0, constrain(edge * 0.55, 0, 1));
+      float grayHue = 0;
+      float graySat = 0;
+      float grayBri = colorBri;
 
-        float grayHue = 0;
-        float graySat = 0;
-        float grayBri = colorBri;
+      float h = lerp(grayHue, colorHue, interaction);
+      float s = lerp(graySat, colorSat, interaction);
+      float b = grayBri;
 
-        float h = lerp(grayHue, colorHue, interaction);
-        float s = lerp(graySat, colorSat, interaction);
-        float b = grayBri;
+      // Core pixel at CA resolution
+      float coreA = map(core, 0, 1, 35, 180);
+      int cCore = caLayer.color(h, s, b, coreA);
+      int idx = y * cols + x;
+      caLayer.pixels[idx] = cCore;
 
-        // --- Tube-TV / pseudo-3D block rendering ---
-        // Brighter cells appear larger and emit a soft halo.
-        float intensity = constrain((b / 100.0) * core, 0, 1);
+      // Cheap halo at CA resolution (a few neighbor cells only)
+      float intensity = constrain((b / 100.0) * core, 0, 1);
+      float aspect = (bgCellH == 0) ? 1.0 : (float)bgCellW / (float)bgCellH;
+      int rx = int(constrain(floor(map(intensity, 0, 1, 0, 2.6) * tubeBloomX * max(0.85, aspect)), 0, 3));
+      int ry = int(constrain(floor(map(intensity, 0, 1, 0, 1.9) * tubeBloomY * max(0.85, 1.0/aspect)), 0, 2));
 
-        // Rectangular bloom (tube-TV): bloom more horizontally than vertically
-        float aspect = (cellHeight == 0) ? 1.0 : (float)cellWidth / (float)cellHeight;
-        int growX = int(constrain(floor(map(intensity, 0, 1, 0, 3.2) * tubeBloomX * max(0.85, aspect)), 0, 7));
-        int growY = int(constrain(floor(map(intensity, 0, 1, 0, 2.4) * tubeBloomY * max(0.85, 1.0/aspect)), 0, 5));
-
-        float coreA = map(core, 0, 1, 25, 75);
-        float haloA = map(core, 0, 1, 6, 28);
-
-        int cCore = color(h, s, b, coreA);
-        int cHalo1 = color(h, s * 0.75, min(100, b * 1.10), haloA);
-        int cHalo2 = color(h, s * 0.65, min(100, b * 1.15), haloA * 0.55);
-        int cHalo3 = color(h, s * 0.55, min(100, b * 1.20), haloA * 0.30);
-
-        int baseX = x * cellWidth;
-        int baseY = y * cellHeight;
-        int x0 = baseX - growX;
-        int y0 = baseY - growY;
-        int x1 = baseX + cellWidth + growX;
-        int y1 = baseY + cellHeight + growY;
-
-        for (int py = y0; py < y1; py++) {
-          if (py < 0 || py >= height) continue;
-          int rowIndex = py * width;
-          for (int px = x0; px < x1; px++) {
-            if (px < 0 || px >= width) continue;
-
-            boolean inCore = (px >= baseX && px < baseX + cellWidth && py >= baseY && py < baseY + cellHeight);
-            if (inCore) {
-              pixels[rowIndex + px] = cCore;
-            } else if (growX > 0 || growY > 0) {
-              int dx = 0;
-              if (px < baseX) dx = baseX - px;
-              else if (px >= baseX + cellWidth) dx = px - (baseX + cellWidth - 1);
-
-              int dy = 0;
-              if (py < baseY) dy = baseY - py;
-              else if (py >= baseY + cellHeight) dy = py - (baseY + cellHeight - 1);
-
-              // Anisotropic distance so halos stretch into rectangles
-              float sx = 3.0 / max(1, growX);
-              float sy = 3.0 / max(1, growY);
-              int d = int(round(max(dx * sx, dy * sy)));
-              if (d == 1) pixels[rowIndex + px] = cHalo1;
-              else if (d == 2) pixels[rowIndex + px] = cHalo2;
-              else if (d == 3) pixels[rowIndex + px] = cHalo3;
-            }
+      if (rx > 0 || ry > 0) {
+        float haloA = map(core, 0, 1, 10, 70);
+        int cHalo = caLayer.color(h, s * 0.70, min(100, b * 1.15), haloA);
+        for (int dx = -rx; dx <= rx; dx++) {
+          int xx = (x + dx + cols) % cols;
+          for (int dy = -ry; dy <= ry; dy++) {
+            if (dx == 0 && dy == 0) continue;
+            int yy = (y + dy + rows) % rows;
+            int j = yy * cols + xx;
+            // Only write halo if empty (keeps cores crisp)
+            if (caLayer.pixels[j] == 0) caLayer.pixels[j] = cHalo;
           }
         }
       }
     }
   }
-  updatePixels();
+
+  caLayer.updatePixels();
+  caLayer.endDraw();
+
+  // Update glow buffer occasionally (cheap because low-res)
+  if (frameCount % glowEvery == 0) {
+    caGlow.beginDraw();
+    caGlow.clear();
+    caGlow.image(caLayer, 0, 0);
+    caGlow.filter(BLUR, glowBlur);
+    caGlow.endDraw();
+  }
+
+  // Composite to main canvas (scale up)
+  noSmooth();
+  blendMode(ADD);
+  tint(255, glowAlpha);
+  image(caGlow, 0, 0, width, height);
+  noTint();
+  blendMode(BLEND);
+
+  image(caLayer, 0, 0, width, height);
 }
 
 // Count live neighbors for a cell
