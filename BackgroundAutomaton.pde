@@ -87,19 +87,19 @@ float injectColorBlend = 0.45;
 
 // --- Blob / Lenia-style MNCA tuning ---
 float blobDiffusion = 0.05;   // slight diffusion = stable blobs, still many individuals
-float blobThr = 0.44;         // higher threshold -> smaller cores (more individuals)
-float blobSoft = 0.030;       // thinner edge transition
+float blobThr = 0.45;         // higher threshold -> smaller cores (more individuals)
+float blobSoft = 0.050;       // thinner edge transition
 float blobWallBoost = 18;     // slimmer/less dominant membranes
 
 // More individuals + size diversity
-float seedChance = 0.020;     // chance per cell to nucleate when conditions allow
-float seedLife = 0.18;        // initial life for new seeds
-float splitErode = 0.035;     // erodes large blobs at high-curvature edges -> encourages splitting
+float seedChance = 0.1;     // chance per cell to nucleate when conditions allow
+float seedLife = 0.10;        // initial life for new seeds
+float splitErode = 0.05;     // erodes large blobs at high-curvature edges -> encourages splitting
 float sizeVarAmt = 0.22;      // per-cell threshold variation (0..0.4)
 
 // Lenia-ish growth parameters (multi-neighborhood)
-float leniaMu = 0.31;         // slightly lower target density -> more pockets
-float leniaSigma = 0.060;     // narrower viable band -> smaller structures
+float leniaMu = 0.28;         // slightly lower target density -> more pockets
+float leniaSigma = 0.040;     // narrower viable band -> smaller structures
 float leniaDt = 0.20;         // slightly faster dynamics
 
 // --- MNCA (Multiple-Neighborhood Cellular Automaton) ---
